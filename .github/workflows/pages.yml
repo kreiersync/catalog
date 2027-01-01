@@ -40,6 +40,13 @@ jobs:
           cp index.html _site/index.html
           python3 scripts/build_catalog.py --owner kreiersync --output-dir _site
 
+      - name: Generate /api/v1/status.json
+        uses: kreier/status-api/.github/actions/generate-status@4fcce6df8e4e2baa2231443371bc4ba7f5ebed02ef09909e882ef66ed4a16e8c
+        with:
+          site_dir: ./_site
+          build_type: static
+          source_path: .
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
         with:

@@ -4,6 +4,15 @@ Notable changes to this project are documented here.
 
 This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] - 2027-01-01
+
+### Added
+
+- Contributions API v1 endpoint with yearly/monthly totals and contribution streaks.
+- Recommended status API v1 metadata during GitHub Pages deployment.
+- License and release badges in the README.
+- Tests covering contributions payload generation and endpoint output.
+
 ## [0.1.0] - 2027-01-01
 
 ### Added

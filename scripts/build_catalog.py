@@ -12,11 +12,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 GITHUB_API = "https://api.github.com"
+GITHUB_GRAPHQL = "https://api.github.com/graphql"
 API_SPEC_URL = "https://kreier.github.io/catalog/api/v1/openapi.yaml"
 PAGES_URL = "https://kreiersync.github.io/catalog/"
 SCHEDULE_CRON = "14 3 1 * *"
@@ -61,6 +62,186 @@ def fetch_profile(owner: str, token: str | None) -> dict[str, Any]:
     url = f"{GITHUB_API}/users/{urllib.parse.quote(owner)}"
     profile, _ = github_json(url, token)
     return profile
+
+
+def github_graphql(query: str, variables: dict[str, Any], token: str) -> dict[str, Any]:
+    request = urllib.request.Request(
+        GITHUB_GRAPHQL,
+        data=json.dumps({"query": query, "variables": variables}).encode("utf-8"),
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "kreiersync-catalog",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"GitHub GraphQL request failed ({error.code})") from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"GitHub GraphQL request failed: {error.reason}") from error
+    if payload.get("errors"):
+        raise RuntimeError(f"GitHub GraphQL returned errors: {payload['errors']}")
+    return payload
+
+
+def compute_streaks(days_by_date: dict[str, int], today_iso: str) -> tuple[int, int]:
+    positive_days = sorted(
+        date.fromisoformat(day) for day, count in days_by_date.items()
+        if count > 0 and day <= today_iso
+    )
+    longest = 0
+    running = 0
+    previous_day: date | None = None
+    for current_day in positive_days:
+        if previous_day is not None and current_day - previous_day == timedelta(days=1):
+            running += 1
+        else:
+            running = 1
+        longest = max(longest, running)
+        previous_day = current_day
+
+    today = date.fromisoformat(today_iso)
+    cursor = today if days_by_date.get(today_iso, 0) > 0 else today - timedelta(days=1)
+    current = 0
+    while days_by_date.get(cursor.isoformat(), 0) > 0:
+        current += 1
+        cursor -= timedelta(days=1)
+    return longest, current
+
+
+def fetch_contributions(
+    profile: dict[str, Any],
+    token: str,
+    today: date | None = None,
+) -> dict[str, Any]:
+    today_date = today or datetime.now(timezone.utc).date()
+    today_iso = today_date.isoformat()
+    created_at = profile.get("created_at")
+    from_year = max(2007, int(created_at[:4])) if created_at else today_date.year
+    query = """
+    query($login: String!, $from: DateTime!, $to: DateTime!) {
+      user(login: $login) {
+        contributionsCollection(from: $from, to: $to) {
+          totalCommitContributions
+          totalIssueContributions
+          totalPullRequestContributions
+          totalPullRequestReviewContributions
+          totalRepositoryContributions
+          restrictedContributionsCount
+          contributionCalendar {
+            totalContributions
+            weeks {
+              contributionDays {
+                date
+                contributionCount
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+    totals = {
+        "total_contributions": 0,
+        "commit_contributions": 0,
+        "issue_contributions": 0,
+        "pull_request_contributions": 0,
+        "pull_request_review_contributions": 0,
+        "repository_contributions": 0,
+        "restricted_contributions": 0,
+    }
+    years = []
+    days_by_date: dict[str, int] = {}
+    for year in range(from_year, today_date.year + 1):
+        response = github_graphql(
+            query,
+            {
+                "login": profile["login"],
+                "from": f"{year}-01-01T00:00:00Z",
+                "to": f"{year}-12-31T23:59:59Z",
+            },
+            token,
+        )
+        user = (response.get("data") or {}).get("user")
+        if not user:
+            raise RuntimeError(f"GitHub GraphQL returned no user for {profile['login']}")
+        collection = user["contributionsCollection"]
+        calendar = collection["contributionCalendar"]
+        month_totals: dict[str, dict[str, int]] = {}
+        year_active_days = 0
+        for week in calendar.get("weeks") or []:
+            for contribution_day in week.get("contributionDays") or []:
+                day = contribution_day["date"]
+                if day > today_iso or day[:4] != str(year):
+                    continue
+                count = int(contribution_day["contributionCount"])
+                days_by_date[day] = count
+                month = day[:7]
+                month_total = month_totals.setdefault(
+                    month, {"total_contributions": 0, "active_days": 0}
+                )
+                month_total["total_contributions"] += count
+                if count > 0:
+                    year_active_days += 1
+                    month_total["active_days"] += 1
+
+        year_totals = {
+            "total_contributions": int(calendar.get("totalContributions") or 0),
+            "commit_contributions": int(collection.get("totalCommitContributions") or 0),
+            "issue_contributions": int(collection.get("totalIssueContributions") or 0),
+            "pull_request_contributions": int(collection.get("totalPullRequestContributions") or 0),
+            "pull_request_review_contributions": int(
+                collection.get("totalPullRequestReviewContributions") or 0
+            ),
+            "repository_contributions": int(collection.get("totalRepositoryContributions") or 0),
+            "restricted_contributions": int(collection.get("restrictedContributionsCount") or 0),
+        }
+        for key, value in year_totals.items():
+            totals[key] += value
+        years.append({
+            "year": year,
+            **year_totals,
+            "active_days": year_active_days,
+            "months": [
+                {"month": month, **month_total}
+                for month, month_total in sorted(month_totals.items())
+            ],
+        })
+
+    longest_streak, current_streak = compute_streaks(days_by_date, today_iso)
+    start_date = min(days_by_date) if days_by_date else f"{from_year}-01-01"
+    end_date = max(days_by_date) if days_by_date else today_iso
+    return {
+        "schema_version": 1,
+        "api_spec": API_SPEC_URL,
+        "generated_at": utc_timestamp(),
+        "account": {
+            "login": profile["login"],
+            "id": profile.get("id"),
+            "name": profile.get("name"),
+            "html_url": profile["html_url"],
+            "catalog_url": PAGES_URL,
+            "created_at": utc_timestamp(created_at) if created_at else None,
+        },
+        "auth_mode": "github_token",
+        "has_restricted_contributions": totals["restricted_contributions"] > 0,
+        "date_range": {
+            "from_year": from_year,
+            "to_year": today_date.year,
+            "start_date": start_date,
+            "end_date": end_date,
+        },
+        "totals": {
+            **totals,
+            "active_days": sum(1 for count in days_by_date.values() if count > 0),
+            "longest_streak_days": longest_streak,
+            "current_streak_days": current_streak,
+        },
+        "years": years,
+    }
 
 
 def fetch_public_repositories(owner: str, token: str | None) -> list[dict[str, Any]]:
@@ -180,8 +361,8 @@ def build_catalog(owner: str, token: str | None) -> dict[str, Any]:
         "schedule": {"cadence": "monthly", "cron": SCHEDULE_CRON},
         "links": {
             "self": f"{PAGES_URL}api/v1/catalog.json",
-            "status": None,
-            "contributions": None,
+            "status": f"{PAGES_URL}api/v1/status.json",
+            "contributions": f"{PAGES_URL}api/v1/contributions.json",
             "accounts": None,
             "openapi": API_SPEC_URL,
         },
@@ -210,10 +391,30 @@ def main() -> None:
         raise SystemExit(1)
 
     payload = build_catalog(args.owner, token)
-    output = args.output_dir / "api" / "v1" / "catalog.json"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"Wrote {output} ({payload['summary']['public_repositories']} public repositories)")
+    contributions = fetch_contributions(payload["account"], token)
+    payload["summary"]["contributions_all_years"] = contributions["totals"]["total_contributions"]
+    payload["sources"].append({
+        "name": "github_graphql_api",
+        "url": GITHUB_GRAPHQL,
+        "generated_at": contributions["generated_at"],
+        "status": "ok",
+    })
+    api_dir = args.output_dir / "api" / "v1"
+    api_dir.mkdir(parents=True, exist_ok=True)
+    catalog_output = api_dir / "catalog.json"
+    catalog_output.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    contributions_output = api_dir / "contributions.json"
+    contributions_output.write_text(
+        json.dumps(contributions, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    print(f"Wrote {catalog_output} ({payload['summary']['public_repositories']} public repositories)")
+    print(
+        f"Wrote {contributions_output} "
+        f"({contributions['totals']['total_contributions']} contributions across "
+        f"{len(contributions['years'])} years)"
+    )
 
 
 if __name__ == "__main__":
