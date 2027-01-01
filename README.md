@@ -1,24 +1,41 @@
 # kreiersync repository catalog
 
-A searchable list of the public repositories owned by [@kreiersync](https://github.com/kreiersync), refreshed by GitHub Actions and published with GitHub Pages.
+A searchable directory of the public repositories owned by [@kreiersync](https://github.com/kreiersync). The site and its JSON API are published with GitHub Pages.
 
-## Catalog API v1
+## Use the catalog
 
-The required endpoint is:
+- **Website:** <https://kreiersync.github.io/catalog/>
+- **Catalog API v1:** <https://kreiersync.github.io/catalog/api/v1/catalog.json>
+- **API specification:** [Catalog OpenAPI 3.1 specification](https://kreier.github.io/catalog/api/v1/openapi.yaml)
 
-```text
-https://kreiersync.github.io/catalog/api/v1/catalog.json
-```
+The API response follows the specification's `CatalogResponse` shape. It provides account information, repository metadata, aggregate statistics, source information, and generation timestamps. Repositories are sourced from GitHub's public REST API; entries marked private are excluded.
 
-Its JSON follows the required `CatalogResponse` shape from the shared [kreier/catalog OpenAPI 3.1 specification](https://kreier.github.io/catalog/api/v1/openapi.yaml). It includes repository metadata, default-branch commit counts, aggregate statistics, account information, and source/build timestamps. Only public repositories are included; private repository names and metadata are filtered out.
+The response includes the default branch commit count and common repository fields such as stars, forks, language, topics, license, and archive/fork status. Some fields are intentionally `null` or empty when this catalog does not obtain that information (for example, release version, detailed languages, and Pages statistics). Commit counts are a snapshot of the default branch and can change between builds.
 
-The website is available at <https://kreiersync.github.io/catalog/>. The workflow rebuilds on pushes to `main`, monthly, and on manual dispatch. It uses GitHub's built-in `GITHUB_TOKEN`; no personal access token or extra repository secrets are required.
+## Updates and deployment
 
-## Local build
+GitHub Actions runs the build and deploy workflow when a commit is pushed to `main`, on the first day of each month, or when manually dispatched from the Actions tab. The workflow runs the test suite, generates the JSON catalog, and publishes the site to GitHub Pages. It uses the repository-provided `GITHUB_TOKEN`; no personal access token or additional secret is needed.
+
+## Build locally
+
+Requirements: Python 3 and a GitHub token with permission to read public repository data. For an authenticated `gh` CLI session:
 
 ```bash
-GITHUB_TOKEN="$(gh auth token)" python3 scripts/build_catalog.py --owner kreiersync --output-dir _site
+mkdir -p _site
 cp index.html _site/index.html
+GITHUB_TOKEN="$(gh auth token)" python3 scripts/build_catalog.py \
+  --owner kreiersync \
+  --output-dir _site
 ```
 
-Run the builder's tests with `python3 -m unittest discover -s tests -v`.
+The generated API file is `_site/api/v1/catalog.json`. To build for a different account, pass its login to `--owner`.
+
+Run the tests with:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+This project is distributed under the terms in [LICENSE](LICENSE).
